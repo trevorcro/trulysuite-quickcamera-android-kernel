@@ -73,6 +73,7 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
     private var exifPreferences = ExifPreferences(false)
     private var cancellationTokenSource = CancellationTokenSource()
     private var lastRecordedVideos: List<BehaviorSubject<Boolean>>? = null
+    private val shutterSound = ShutterSound()
     private var lastRecordedVideoSubscriptions: MutableList<Disposable>? = null
     private var colorMatrix: List<Double>? = null
 
@@ -855,6 +856,57 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
         // held still, for the Camera's panoramas.
         MethodChannel(binding.binaryMessenger, "camerawesome/exposure_lock")
             .setMethodCallHandler { call, result -> exposureLock(call, result) }
+        // TRULY PATCH (2026-12-31, PATCHED.md): a photo's own sound.
+        MethodChannel(binding.binaryMessenger, "camerawesome/shutter_sound")
+            .setMethodCallHandler(shutterSound)
+        // TRULY PATCH (2026-12-31, PATCHED.md): the live picture as a photo.
+        MethodChannel(binding.binaryMessenger, "camerawesome/screenshot")
+            .setMethodCallHandler { call, result -> screenshot(call, result) }
+    }
+
+    /** TRULY PATCH (2026-12-31): "save", see PreviewScreenshot. */
+    private fun screenshot(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.argument<String>("path")
+        val rgba = call.argument<ByteArray>("rgba")
+        if (call.method != "save") {
+            result.notImplemented()
+            return
+        }
+        if (path == null || rgba == null) {
+            result.success(false)
+            return
+        }
+        val width = call.argument<Int>("width") ?: 0
+        val height = call.argument<Int>("height") ?: 0
+        val ratio = call.argument<Double>("ratio") ?: 1.0
+        val flip = call.argument<Boolean>("flip") ?: false
+        // How far the phone is turned, and so the picture with it.
+        val turn = when (orientationStreamListener?.surfaceOrientation) {
+            android.view.Surface.ROTATION_270 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_90 -> 270
+            else -> 0
+        }
+        CoroutineScope(Dispatchers.Main).launch {
+            val saved = withContext(Dispatchers.Default) {
+                PreviewScreenshot.save(rgba, width, height, ratio, turn, flip, File(path))
+            }
+            if (!saved || !exifPreferences.saveGPSLocation) {
+                result.success(saved)
+                return@launch
+            }
+            retrieveLocation { place ->
+                try {
+                    ExifInterface(path).apply {
+                        setGpsInfo(place)
+                        saveAttributes()
+                    }
+                } catch (e: IOException) {
+                    Log.e(CamerawesomePlugin.TAG, "camera screenshot", e)
+                }
+                result.success(true)
+            }
+        }
     }
 
     /**
@@ -969,6 +1021,7 @@ class CameraAwesomeX : CameraInterface, FlutterPlugin, ActivityAware {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPluginBinding) {
+        shutterSound.release()
         this.binding = null
     }
 
